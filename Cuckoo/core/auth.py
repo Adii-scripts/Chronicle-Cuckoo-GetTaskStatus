@@ -4,8 +4,6 @@ and returns them as a typed dataclass. This module is the single source of truth
 for authentication parameters used by the Cuckoo integration.
 """
 
-# Standard library
-import re
 
 # Third-party
 from dataclasses import dataclass

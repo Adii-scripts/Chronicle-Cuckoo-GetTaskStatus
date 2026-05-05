@@ -86,7 +86,7 @@ def main() -> None:
     task_id: str = extract_script_param(
         siemplify=siemplify,
         input_dictionary=siemplify.parameters,
-        param_name="task_id",
+        param_name="TASK ID",
         is_mandatory=True,
         print_value=True,
     )
