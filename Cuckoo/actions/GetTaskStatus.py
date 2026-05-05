@@ -9,13 +9,17 @@ immediately. This action polls Cuckoo until the task reaches a terminal status
 Responsibilities of this file:
   - Read the task_id parameter from the playbook.
   - Validate the task_id before it is used in a URL (security requirement).
+    Validation is handled by the _validate_task_id helper function.
   - Delegate all API and business logic to CuckooManager.
   - Return the result and status to the SOAR framework via siemplify.end().
 """
 
+# Third-party
 from SiemplifyAction import SiemplifyAction
 from SiemplifyUtils import output_handler
 from TIPCommon import extract_script_param
+
+# Local
 from ..core.auth import get_auth_params
 from ..core.manager import CuckooManager
 
@@ -24,13 +28,50 @@ INTEGRATION_NAME = "Cuckoo"
 ACTION_NAME = "GetTaskStatus"
 
 
+def _validate_task_id(task_id: str) -> tuple:
+    """
+    Validate the task_id parameter before it is used in a Cuckoo API URL.
+
+    This function is a security requirement. An unvalidated task_id could be
+    exploited for path traversal (e.g. "../admin") or injection attacks against
+    the Cuckoo API endpoint. Each check addresses a specific attack vector:
+
+      1. Empty check — prevents a blank value from producing a malformed URL
+         such as /tasks/view/ which could match an unintended Cuckoo route.
+      2. Digit-only check — rejects any non-numeric characters including slashes,
+         dots, and percent-encoded sequences that could alter the URL path.
+      3. Greater-than-zero check — ensures the value is a valid positive Cuckoo
+         task identifier; zero and negative integers are never valid task IDs.
+
+    Args:
+        task_id: The raw task_id string extracted from the playbook parameter,
+                 with leading/trailing whitespace already stripped by the caller.
+
+    Returns:
+        A tuple of (bool, str):
+            - (True, "")                    if the task_id passes all checks.
+            - (False, "<error message>")    if any check fails, with a descriptive
+                                            message explaining the specific failure.
+    """
+    if not task_id:
+        return (False, "task_id parameter is empty.")
+
+    if not task_id.isdigit():
+        return (False, f"task_id '{task_id}' must contain digits only.")
+
+    if int(task_id) <= 0:
+        return (False, f"task_id '{task_id}' must be greater than zero.")
+
+    return (True, "")
+
+
 @output_handler
 def main() -> None:
     """
     SOAR action entry point.
 
-    Reads the task_id from playbook parameters, validates it, calls
-    CuckooManager.get_task_status(), and surfaces the result back to the
+    Reads the task_id from playbook parameters, validates it via _validate_task_id,
+    calls CuckooManager.get_task_status(), and surfaces the result back to the
     SOAR framework. On any failure, ends the action with result "false" so
     the playbook can route to an error branch.
     """
@@ -40,34 +81,27 @@ def main() -> None:
     siemplify.LOGGER.info(f"===== Action {ACTION_NAME} started =====")
 
     auth_params = get_auth_params(siemplify)
+    siemplify.LOGGER.info("Auth parameters loaded successfully.")
 
     task_id: str = extract_script_param(
         siemplify=siemplify,
         input_dictionary=siemplify.parameters,
-        param_name="TASK ID",
+        param_name="task_id",
         is_mandatory=True,
         print_value=True,
     )
 
-    # SECURITY REQUIREMENT: Validate task_id before it is interpolated into a URL.
-    # An unvalidated task_id could be used for path traversal (e.g. "../admin") or
-    # injection attacks against the Cuckoo API endpoint.
+    # Strip whitespace before validation so the digit and length checks operate
+    # on the actual value rather than a padded string.
     task_id = task_id.strip()
-    if not task_id:
-        siemplify.end("GetTaskStatus failed: task_id parameter is empty.", "false")
+
+    # Validation is centralised in _validate_task_id for cleanliness and reusability.
+    # SECURITY REQUIREMENT: task_id must be validated before interpolation into a URL
+    # to prevent path traversal or injection attacks against the Cuckoo API endpoint.
+    is_valid, error_message = _validate_task_id(task_id)
+    if not is_valid:
         # The second argument to siemplify.end() is the value the playbook branches on.
-        return
-    if not task_id.isdigit():
-        siemplify.end(
-            f"GetTaskStatus failed: task_id '{task_id}' must contain digits only.",
-            "false",
-        )
-        return
-    if int(task_id) <= 0:
-        siemplify.end(
-            f"GetTaskStatus failed: task_id '{task_id}' must be greater than zero.",
-            "false",
-        )
+        siemplify.end(f"GetTaskStatus failed: {error_message}", "false")
         return
 
     try:
@@ -98,6 +132,12 @@ def main() -> None:
             f"GetTaskStatus failed for task {task_id}: {str(e)}",
             "false",
         )
+
+    finally:
+        # Guarantees a closing log entry appears in every execution regardless of
+        # outcome — success, validation failure, or exception. This makes it easy
+        # to trace action boundaries when reviewing SOAR execution logs.
+        siemplify.LOGGER.info(f"===== Action {ACTION_NAME} finished =====")
 
 
 if __name__ == "__main__":

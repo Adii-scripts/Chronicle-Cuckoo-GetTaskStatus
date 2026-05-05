@@ -3,22 +3,28 @@ Contains all business logic for the Cuckoo SOAR integration.
 Takes raw API responses from CuckooApiClient and transforms them into clean,
 meaningful data structures for the SOAR action layer.
 This module has no knowledge of HTTP internals or SOAR framework specifics.
+
+Status constants (VALID_STATUSES, TERMINAL_STATUSES, WAITING_STATUSES) and
+MAX_TARGET_LENGTH are imported from constants.py — the single source of truth
+for all shared constants in this integration.
 """
 
+# Standard library
+import logging
+from datetime import datetime
+from typing import Optional
+
+# Local — status constants and MAX_TARGET_LENGTH are centralised in constants.py
+# to avoid duplication and ensure a single source of truth across all files.
 from .auth import SessionAuthenticationParameters
 from .api.api_client import CuckooApiClient
-from typing import Optional
-from datetime import datetime
+from .constants import VALID_STATUSES, TERMINAL_STATUSES, WAITING_STATUSES, MAX_TARGET_LENGTH
 
 
-# The four statuses Cuckoo can return for a submitted task.
-VALID_STATUSES = {"pending", "running", "completed", "reported"}
-
-# Statuses that cause the playbook to stop looping and branch to the next step.
-TERMINAL_STATUSES = {"reported", "failed"}
-
-# Statuses that mean analysis is still in progress — the playbook should wait and check again.
-WAITING_STATUSES = {"pending", "running", "completed"}
+# Module-level logger used for internal manager warnings and info messages.
+# These do not surface to the SOAR case timeline but are visible in debug logs,
+# making it easier to trace playbook flow and diagnose unexpected Cuckoo behaviour.
+logger = logging.getLogger(__name__)
 
 
 class CuckooManager:
@@ -57,7 +63,7 @@ class CuckooManager:
 
         Returns:
             Elapsed time in whole minutes as an int, or None if either timestamp
-            is missing or cannot be parsed.
+            is missing, cannot be parsed, or produces a negative duration.
         """
         if started_on is None or completed_on is None:
             return None
@@ -68,7 +74,20 @@ class CuckooManager:
             start_dt = datetime.strptime(started_on, fmt)
             end_dt = datetime.strptime(completed_on, fmt)
             delta = end_dt - start_dt
-            return int(delta.total_seconds() // 60)
+            duration_minutes = int(delta.total_seconds() // 60)
+
+            # A negative duration means completed_on is earlier than started_on,
+            # which indicates malformed or swapped timestamps from Cuckoo.
+            # Returning None is safer than surfacing a nonsensical negative value
+            # to the SOAR case timeline.
+            if duration_minutes < 0:
+                logger.warning(
+                    "Negative duration calculated for task — timestamps may be malformed: "
+                    f"started_on={started_on}, completed_on={completed_on}"
+                )
+                return None
+
+            return duration_minutes
         except Exception:
             return None
 
@@ -98,6 +117,12 @@ class CuckooManager:
         Returns:
             A single human-readable string suitable for the SOAR timeline.
         """
+        # Long file paths or URLs are truncated to MAX_TARGET_LENGTH characters
+        # (defined in constants.py) to keep the SOAR case timeline readable and
+        # prevent excessively long strings from cluttering the analyst view.
+        if len(target) > MAX_TARGET_LENGTH:
+            target = target[:MAX_TARGET_LENGTH] + "..."
+
         if status == "reported":
             if duration_minutes is not None:
                 return (
@@ -188,11 +213,32 @@ class CuckooManager:
         started_on: Optional[str] = task.get("started_on", None)
         completed_on: Optional[str] = task.get("completed_on", None)
 
+        # Validate the status against VALID_STATUSES (from constants.py).
+        # An unexpected status is logged as a warning rather than raised so the
+        # action still returns something useful to the playbook instead of crashing.
+        if status not in VALID_STATUSES and status != "unknown":
+            logger.warning(
+                f"Unexpected status '{status}' received from Cuckoo for task {task_id} "
+                f"— expected one of {VALID_STATUSES}"
+            )
+
         # A non-empty errors list means the task failed even if Cuckoo reported a
         # different status (e.g. "completed"). Override status to "failed" so the
         # playbook branches correctly without relying on Cuckoo's inconsistent behaviour.
         if errors:
             status = "failed"
+
+        # Log the playbook routing decision so the flow is visible in debug logs.
+        if status in TERMINAL_STATUSES:
+            # Terminal status reached — the playbook will exit the loop and branch forward.
+            logger.info(
+                f"Task {task_id} reached terminal status: {status} — playbook will branch forward"
+            )
+        elif status in WAITING_STATUSES:
+            # Waiting status — the playbook will loop and call GetTaskStatus again.
+            logger.info(
+                f"Task {task_id} is in waiting status: {status} — playbook will loop"
+            )
 
         duration_minutes: Optional[int] = self._calculate_duration(started_on, completed_on)
 

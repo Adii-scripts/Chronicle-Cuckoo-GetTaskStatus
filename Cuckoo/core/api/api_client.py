@@ -2,17 +2,22 @@
 Handles all HTTP communication with the Cuckoo REST API.
 This module is responsible only for making HTTP calls and surfacing HTTP-level
 errors as clean exceptions. It contains no business logic.
+
+TIMEOUT and MOCK_TASK_ID are imported from constants.py rather than defined
+here to avoid duplication and ensure a single source of truth for shared values.
 """
 
+# Standard library
+import warnings
+
+# Third-party
 import requests
-from requests.exceptions import HTTPError
+from requests.exceptions import HTTPError, ConnectionError, Timeout
 from typing import Optional
 
+# Local — TIMEOUT and MOCK_TASK_ID are centralised in constants.py to avoid duplication
+from ..constants import TIMEOUT, MOCK_TASK_ID
 
-# Number of seconds to wait before aborting an HTTP request.
-# A timeout is mandatory here: without it, a slow or unreachable Cuckoo instance
-# would cause the SOAR playbook to hang indefinitely, blocking the entire case.
-TIMEOUT = 15
 
 # ============================================================
 # WARNING: MOCK MODE IS ENABLED.
@@ -23,10 +28,6 @@ TIMEOUT = 15
 # instance is available. When True, every API method returns hardcoded fixture
 # data instead of making real HTTP requests.
 MOCK_MODE = True
-
-# The fake task ID returned by the mock response so downstream code has a
-# realistic-looking identifier to work with during testing.
-MOCK_TASK_ID = "889621"
 
 
 class CuckooApiClient:
@@ -56,6 +57,22 @@ class CuckooApiClient:
         if api_token:
             self._session.headers["Authorization"] = f"Bearer {api_token}"
             # NEVER log api_token anywhere in this class — it is a secret credential.
+
+    def __del__(self) -> None:
+        """
+        Close the underlying requests Session when this client is garbage collected.
+
+        Explicitly closing the session releases the connection pool and any open
+        sockets, preventing connection leaks in long-running processes such as a
+        SOAR platform that may instantiate many clients over its lifetime.
+        """
+        try:
+            self._session.close()
+        except Exception:
+            # Exceptions inside __del__ are suppressed because Python ignores them
+            # anyway and raising here could mask the original error that triggered
+            # garbage collection in the first place.
+            pass
 
     def _get_mock_response(self) -> dict:
         """
@@ -101,7 +118,8 @@ class CuckooApiClient:
             Parsed JSON body as a dict, or an empty dict if the response has no content.
 
         Raises:
-            Exception: On any non-2xx HTTP status or a 404 task-not-found condition.
+            Exception: On any non-2xx HTTP status, a 404 task-not-found condition,
+                       or a response body that cannot be parsed as JSON.
         """
         try:
             response.raise_for_status()
@@ -124,7 +142,16 @@ class CuckooApiClient:
         if not response.content:
             return {}
 
-        return response.json()
+        # Guard against Cuckoo returning a 2xx response with a non-JSON body
+        # (e.g. an HTML error page from a misconfigured reverse proxy).
+        try:
+            return response.json()
+        except (ValueError, Exception):
+            # Truncate to 200 characters to avoid flooding logs with large HTML pages.
+            preview = response.text[:200]
+            raise Exception(
+                f"Cuckoo returned a non-JSON response — content type may be incorrect: {preview}"
+            )
 
     def get_task_status(self, task_id: str) -> dict:
         """
@@ -134,15 +161,22 @@ class CuckooApiClient:
         as a dict. When MOCK_MODE is True, returns fixture data without making
         any real HTTP request.
 
+        For real HTTP calls, a single retry is attempted on transient network
+        failures (ConnectionError, Timeout). HTTP-level errors such as 404 or
+        500 are valid Cuckoo responses and are not retried — retrying them would
+        not change the outcome and would only add unnecessary latency.
+
         Args:
             task_id: The numeric Cuckoo task identifier as a string.
 
         Returns:
             Dict containing the full Cuckoo task object under the "task" key.
+
+        Raises:
+            Exception: If both retry attempts fail due to ConnectionError or Timeout.
         """
         if MOCK_MODE:
             # Mock mode is active — no real HTTP request will be made.
-            import warnings
             warnings.warn(
                 "CuckooApiClient.get_task_status: MOCK_MODE is True. "
                 "Returning fake data. Set MOCK_MODE = False before deploying.",
@@ -153,5 +187,25 @@ class CuckooApiClient:
         # Endpoint reference: GET /tasks/view/{id} — Cuckoo REST API docs, Tasks section.
         url = f"{self.api_root}/tasks/view/{task_id}"
 
-        response = self._session.get(url, timeout=TIMEOUT)
-        return self._handle_response(response)
+        # Retry loop: attempt the request up to 2 times on transient network errors.
+        # Only ConnectionError and Timeout are retried because they indicate the
+        # network or Cuckoo process is temporarily unavailable. HTTP errors (4xx/5xx)
+        # are deterministic responses from Cuckoo and retrying them would not help.
+        max_attempts = 2
+        last_error = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self._session.get(url, timeout=TIMEOUT)
+                return self._handle_response(response)
+            except (ConnectionError, Timeout) as e:
+                last_error = e
+                if attempt < max_attempts:
+                    # Log the transient failure and try once more before giving up.
+                    warnings.warn(
+                        f"Attempt {attempt} failed: {e}. Retrying...",
+                        stacklevel=2,
+                    )
+
+        # Both attempts exhausted — surface a clean error rather than the raw exception.
+        raise Exception(f"Cuckoo API unreachable after {max_attempts} attempts: {last_error}")

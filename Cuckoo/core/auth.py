@@ -4,7 +4,13 @@ and returns them as a typed dataclass. This module is the single source of truth
 for authentication parameters used by the Cuckoo integration.
 """
 
+# Standard library
+import re
+
+# Third-party
 from dataclasses import dataclass
+
+# Local
 from TIPCommon import extract_script_param
 
 
@@ -39,6 +45,9 @@ def get_auth_params(siemplify) -> SessionAuthenticationParameters:
     Returns:
         SessionAuthenticationParameters populated with api_root, api_token,
         and verify_ssl as extracted from the SOAR global configuration.
+
+    Raises:
+        ValueError: If api_root is empty or does not start with http:// or https://.
     """
 
     api_root = extract_script_param(
@@ -48,6 +57,19 @@ def get_auth_params(siemplify) -> SessionAuthenticationParameters:
         is_mandatory=True,
         print_value=True,
     ).rstrip("/")  # Strip trailing slashes so URL construction never produces double slashes
+
+    # Validate api_root early so any misconfiguration surfaces here with a clear,
+    # actionable message rather than deep inside api_client.py as a confusing
+    # requests.exceptions.MissingSchema or ConnectionError.
+    if not api_root:
+        raise ValueError(
+            "Api Root cannot be empty — please provide the full URL of the "
+            "Cuckoo instance e.g. http://x.x.x.x:8090"
+        )
+    if not api_root.startswith(("http://", "https://")):
+        raise ValueError(
+            f"Api Root must start with http:// or https:// — received: {api_root}"
+        )
 
     api_token = extract_script_param(
         siemplify=siemplify,
